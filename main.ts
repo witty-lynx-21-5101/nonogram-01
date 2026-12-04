@@ -5,7 +5,10 @@
 //      fixed point, with dirty-line propagation;
 //   2. full two-way probing: every unknown cell is tried filled and empty,
 //      contradictions rule a value out, and cells both trials agree on are set;
-//   3. deterministic depth-first search, branching on whole lines: at each
+//   3. deterministic depth-first search, branching on whole lines;
+//   4. large puzzles (over 50 a side): belief-propagation decimation
+//      (high-confidence fixes only, exact propagation after every batch)
+//      with an exact probe/DFS tail — see solveLarge below. at each
 //      node the line with the fewest consistent placements (counted by a
 //      capped DP) is tried placement by placement, falling back to a single
 //      cell of the most constrained line when every line has too many.
@@ -735,6 +738,232 @@ function completeGrid(P, grid) {
   }
 }
 
+// ---- Belief propagation + decimation for large puzzles (60-70 a side) ----
+// Factor graph: each cell has exactly two factors (its row automaton, its
+// column automaton). Messages are factor->cell distributions from scaled
+// forward-backward DP over the run-length automaton. Decimation fixes only
+// high-confidence cells (belief <= 0.01 or >= 0.99); after every batch the
+// exact propagator checks the partial grid, so a wrong fix is caught as
+// soon as it becomes detectable. When no cell is confident any more, the
+// exact probe+DFS tail finishes the puzzle. Fully deterministic: no clock,
+// no randomness anywhere in this path (ties break by cell index).
+
+function bpBuildAuto(clue) {
+  const k = clue.length;
+  const base = new Int32Array(k + 1);
+  for (let j = 0; j < k; j++) base[j + 1] = base[j] + clue[j] + 1;
+  const nS = base[k] + 1;
+  const tF = new Int32Array(nS).fill(-1), tE = new Int32Array(nS).fill(-1);
+  const accept = new Uint8Array(nS);
+  const stateOf = (j, r) => (j < k ? base[j] + r : base[k]);
+  for (let j = 0; j <= k; j++) {
+    const rMax = j < k ? clue[j] : 0;
+    for (let r = 0; r <= rMax; r++) {
+      const s = stateOf(j, r);
+      if (r === 0) tE[s] = s; else if (r === clue[j]) tE[s] = stateOf(j + 1, 0);
+      if (r === 0) { if (j < k) tF[s] = stateOf(j, 1); }
+      else if (r < clue[j]) tF[s] = stateOf(j, r + 1);
+    }
+  }
+  accept[base[k]] = 1;
+  if (k > 0) accept[stateOf(k - 1, clue[k - 1])] = 1;
+  return { k, nS, tF, tE, accept };
+}
+
+function bpFactorMessages(auto, L, w0, w1, msg1, alpha, beta) {
+  const S = auto.nS;
+  const { tF, tE, accept } = auto;
+  alpha.fill(0); beta.fill(0);
+  alpha[0] = 1;
+  for (let i = 0; i < L; i++) {
+    const row = i * S, nxt = (i + 1) * S;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      const c = alpha[row + s]; if (c === 0) continue;
+      const nsE = tE[s]; if (nsE >= 0) { const v = c * w0[i]; alpha[nxt + nsE] += v; sum += v; }
+      const nsF = tF[s]; if (nsF >= 0) { const v = c * w1[i]; alpha[nxt + nsF] += v; sum += v; }
+    }
+    if (sum === 0) return 0;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) alpha[nxt + s] *= inv;
+  }
+  let total = 0;
+  for (let s = 0; s < S; s++) if (accept[s]) total += alpha[L * S + s];
+  if (total === 0) return 0;
+  for (let s = 0; s < S; s++) beta[L * S + s] = accept[s] ? 1 : 0;
+  for (let i = L - 1; i >= 0; i--) {
+    const row = i * S, nxt = (i + 1) * S;
+    let sum = 0;
+    for (let s = 0; s < S; s++) {
+      let v = 0;
+      const nsE = tE[s]; if (nsE >= 0) v += w0[i] * beta[nxt + nsE];
+      const nsF = tF[s]; if (nsF >= 0) v += w1[i] * beta[nxt + nsF];
+      beta[row + s] = v; sum += v;
+    }
+    if (sum === 0) return 0;
+    const inv = 1 / sum;
+    for (let s = 0; s < S; s++) beta[row + s] *= inv;
+  }
+  for (let i = 0; i < L; i++) {
+    const row = i * S, nxt = (i + 1) * S;
+    let m0 = 0, m1 = 0;
+    for (let s = 0; s < S; s++) {
+      const c = alpha[row + s]; if (c === 0) continue;
+      const nsE = tE[s]; if (nsE >= 0) m0 += c * beta[nxt + nsE];
+      const nsF = tF[s]; if (nsF >= 0) m1 += c * beta[nxt + nsF];
+    }
+    const tot = m0 + m1;
+    msg1[i] = tot === 0 ? 0.5 : m1 / tot;
+  }
+  return total;
+}
+
+const bpClampLO = (p) => { const q = Math.min(Math.max(p, 1e-9), 1 - 1e-9); return Math.log(q / (1 - q)); };
+const bpSig = (lo) => { if (lo > 30) return 1 - 1e-13; if (lo < -30) return 1e-13; return 1 / (1 + Math.exp(-lo)); };
+
+class BP {
+  constructor(P) {
+    this.P = P;
+    this.W = P.width; this.H = P.height;
+    this.rowAutos = P.rows.map(bpBuildAuto);
+    this.colAutos = P.cols.map(bpBuildAuto);
+    this.fixed = new Int8Array(this.W * this.H).fill(-1);
+    this.rowMsg = new Float64Array(this.W * this.H).fill(0.5);
+    this.colMsg = new Float64Array(this.W * this.H).fill(0.5);
+    const maxS = Math.max(...this.rowAutos.map(a => a.nS), ...this.colAutos.map(a => a.nS));
+    const maxL = Math.max(this.W, this.H);
+    this.alpha = new Float64Array((maxL + 1) * maxS);
+    this.beta = new Float64Array((maxL + 1) * maxS);
+    this.w0 = new Float64Array(maxL); this.w1 = new Float64Array(maxL);
+    this.msg = new Float64Array(maxL);
+  }
+  run(maxIter = 80, tol = 1e-3, damp = 0.3) {
+    const { W, H } = this;
+    let maxChange = Infinity, iters = 0;
+    for (let it = 0; it < maxIter; it++) {
+      maxChange = 0; iters = it + 1;
+      for (let y = 0; y < H; y++) {
+        const auto = this.rowAutos[y];
+        for (let x = 0; x < W; x++) {
+          const f = this.fixed[y * W + x];
+          if (f === 0) { this.w0[x] = 1; this.w1[x] = 0; }
+          else if (f === 1) { this.w0[x] = 0; this.w1[x] = 1; }
+          else { const c = this.colMsg[y * W + x]; this.w0[x] = 1 - c; this.w1[x] = c; }
+        }
+        const tot = bpFactorMessages(auto, W, this.w0, this.w1, this.msg, this.alpha, this.beta);
+        if (tot === 0) return { ok: false, iters, maxChange: Infinity };
+        for (let x = 0; x < W; x++) {
+          const idx = y * W + x;
+          if (this.fixed[idx] >= 0) { this.rowMsg[idx] = this.fixed[idx] === 1 ? 1 - 1e-12 : 1e-12; continue; }
+          const p = bpSig((1 - damp) * bpClampLO(this.msg[x]) + damp * bpClampLO(this.rowMsg[idx]));
+          maxChange = Math.max(maxChange, Math.abs(p - this.rowMsg[idx]));
+          this.rowMsg[idx] = p;
+        }
+      }
+      for (let x = 0; x < W; x++) {
+        const auto = this.colAutos[x];
+        for (let y = 0; y < H; y++) {
+          const f = this.fixed[y * W + x];
+          if (f === 0) { this.w0[y] = 1; this.w1[y] = 0; }
+          else if (f === 1) { this.w0[y] = 0; this.w1[y] = 1; }
+          else { const r = this.rowMsg[y * W + x]; this.w0[y] = 1 - r; this.w1[y] = r; }
+        }
+        const tot = bpFactorMessages(auto, H, this.w0, this.w1, this.msg, this.alpha, this.beta);
+        if (tot === 0) return { ok: false, iters, maxChange: Infinity };
+        for (let y = 0; y < H; y++) {
+          const idx = y * W + x;
+          if (this.fixed[idx] >= 0) { this.colMsg[idx] = this.fixed[idx] === 1 ? 1 - 1e-12 : 1e-12; continue; }
+          const p = bpSig((1 - damp) * bpClampLO(this.msg[y]) + damp * bpClampLO(this.colMsg[idx]));
+          maxChange = Math.max(maxChange, Math.abs(p - this.colMsg[idx]));
+          this.colMsg[idx] = p;
+        }
+      }
+      if (maxChange < tol) break;
+    }
+    return { ok: true, iters, maxChange };
+  }
+  beliefs() {
+    const b = new Float64Array(this.W * this.H);
+    for (let i = 0; i < b.length; i++) {
+      if (this.fixed[i] >= 0) { b[i] = this.fixed[i]; continue; }
+      const r = this.rowMsg[i], c = this.colMsg[i];
+      const p1 = r * c, p0 = (1 - r) * (1 - c);
+      b[i] = p1 + p0 === 0 ? 0.5 : p1 / (p1 + p0);
+    }
+    return b;
+  }
+}
+
+// Hybrid large-puzzle solver: BP decimation (high-confidence fixes only,
+// exact propagation after every batch) + exact probe/DFS tail.
+// Returns a solved grid, or null. Budgets are counted in work (BP iterations
+// and line solves), never wall clock, so two runs agree byte for byte.
+const BP_CONF = 0.49; // fix only beliefs <= 0.01 or >= 0.99
+const BP_BATCH = 200;
+const BP_ROUNDS = 120;
+
+function solveLarge(P, G) {
+  const W = P.width, H = P.height;
+  let maxBlocks = 0;
+  for (const c of P.rows) maxBlocks = Math.max(maxBlocks, c.length);
+  for (const c of P.cols) maxBlocks = Math.max(maxBlocks, c.length);
+  const S = makeScratch(Math.max(W, H), maxBlocks, W, H);
+  const work = { n: 0 };
+  const tailLimit = 150000; // line solves for the exact tail phase
+  const grid = new Int8Array(W * H); // UNKNOWN / FILLED / EMPTY
+  const bp = new BP(P);
+  const syncGridFromBP = () => {
+    for (let i = 0; i < grid.length; i++) {
+      if (bp.fixed[i] >= 0) grid[i] = bp.fixed[i] === 1 ? FILLED : EMPTY;
+    }
+  };
+  const syncBPFromGrid = () => {
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] !== UNKNOWN) bp.fixed[i] = grid[i] === FILLED ? 1 : 0;
+    }
+  };
+  const allDirty = () => ({ dr: new Uint8Array(H).fill(1), dc: new Uint8Array(W).fill(1) });
+
+  for (let round = 0; round < BP_ROUNDS && G.bp < BP_GLOBAL_CAP; round++) {
+    const r = bp.run(80, 1e-3, 0.3);
+    G.bp += r.iters;
+    if (!r.ok) return null;
+    syncGridFromBP();
+    // Exact propagation check on the partial grid (sound: catches a wrong
+    // fix as soon as the fixed cells make some line impossible).
+    let { dr, dc } = allDirty();
+    let st = propagate(P, grid, S, work, tailLimit, dr, dc);
+    if (st === 'solved') { G.n += work.n; return { grid, solved: true, work: work.n }; }
+    if (st === 'contradiction' || st === 'over') return null;
+    syncBPFromGrid();
+    const b = bp.beliefs();
+    const cands = [];
+    for (let i = 0; i < b.length; i++) {
+      if (bp.fixed[i] < 0 && Math.abs(b[i] - 0.5) >= BP_CONF) cands.push([Math.abs(b[i] - 0.5), i, b[i]]);
+    }
+    if (cands.length === 0) break; // no confident cell left: exact tail
+    cands.sort((a, c) => c[0] - a[0] || a[1] - c[1]);
+    const take = Math.min(BP_BATCH, cands.length);
+    for (let i = 0; i < take; i++) bp.fixed[cands[i][1]] = cands[i][2] > 0.5 ? 1 : 0;
+  }
+  // Exact tail: probe, then DFS, on the partial grid.
+  syncGridFromBP();
+  let { dr, dc } = allDirty();
+  let st = propagate(P, grid, S, work, tailLimit, dr, dc);
+  if (st === 'solved') { G.n += work.n; return { grid, solved: true, work: work.n }; }
+  if (st !== 'contradiction' && work.n < tailLimit) {
+    const probeLimit = Math.min(tailLimit, work.n + 60000);
+    st = probe(P, grid, S, work, probeLimit);
+    if (st === 'solved') { G.n += work.n; return { grid, solved: true, work: work.n }; }
+  }
+  if (st !== 'contradiction' && work.n < tailLimit) {
+    const found = search(P, grid, S, work, tailLimit);
+    if (found) { G.n += work.n; return { grid: found, solved: true, work: work.n }; }
+  }
+  G.n += work.n;
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // Per-puzzle driver: propagate, probe, search, then always emit a grid.
 // Budgets (in line solves) grow with puzzle size; the whole set stays far
@@ -752,12 +981,18 @@ function solvePuzzle(P, G) {
   const grid = new Int8Array(W * H);
   const work = { n: 0 };
   const maxSide = Math.max(W, H);
+  if (maxSide > 50) {
+    const r = solveLarge(P, G);
+    if (r) return r;
+    completeGrid(P, grid);
+    return { grid, solved: false, work: 0 };
+  }
   // Per-puzzle caps (line solves). Small/medium puzzles solve well inside
   // these; the big ones cannot be cracked by propagation+search at all, so
   // they get a small cap instead of burning the wall. A global cap bounds
   // the whole set: the graded run must stay far inside 60 s.
   const totalLimit =
-    maxSide <= 30 ? 150000 : maxSide <= 50 ? 400000 : 20000;
+    maxSide <= 30 ? 150000 : maxSide <= 50 ? 150000 : 20000;
   const probeCap = maxSide <= 30 ? 50000 : maxSide <= 50 ? 120000 : 10000;
   const overGlobal = () => G.n + work.n > GLOBAL_CAP;
 
@@ -790,12 +1025,13 @@ function solvePuzzle(P, G) {
 
 // Global work cap (line solves) across the whole set.
 const GLOBAL_CAP = 450000;
+const BP_GLOBAL_CAP = 4000; // BP iterations across the whole set (deterministic)
 
 // ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
-const G = { n: 0 };
+const G = { n: 0, bp: 0 };
 for (const id of readdirSync(INPUT_DIR).sort()) {
   try {
     const text = readFileSync(join(INPUT_DIR, id, 'puzzle.txt'), 'utf8');

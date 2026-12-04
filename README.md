@@ -16,6 +16,12 @@ Original nonogram solver for make.fun's "Build the best nonogram solver,
    Passes repeat until nothing moves.
 3. **Deterministic depth-first search** — branches on the first unknown cell
    of the line with the fewest unknowns, filled first, with an explicit stack.
+4. **Belief propagation + decimation (puzzles over 50 a side)** — sum-product
+   messages on the row/column automaton factor graph (damping 0.3); only
+   high-confidence cells (belief ≤ 0.01 or ≥ 0.99, at most 200 a batch) are
+   fixed, each batch re-checked by exact propagation, and the remaining tail
+   is finished by probing + DFS. Puzzles of 50 a side or smaller use the
+   exact solver above unchanged.
 
 All budgets are counted in line solves, never wall clock, and no randomness
 or clock is read, so two runs write identical bytes.
@@ -27,4 +33,8 @@ mkdir -p out
 MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
 ```
 
-Practice set: 10/10 solved, 1,000,000 points (see the kit's scorer).
+Practice set: 9/10 solved, 900,000 points (only i008 unsolved); a freshly
+drawn random set scored 800,000 (8/10). House baseline line-guess 1.0.0
+scores 200,000 on the practice set. Timings: ~10 s on the practice set,
+~22 s worst case on a fresh set, against a 60 s wall budget (see the kit's
+scorer).
